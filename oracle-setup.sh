@@ -13,6 +13,66 @@ X="$W/worker.sh"
 LOCK="$W/lock"
 UNIT="debian13-migration"
 
+# CLI defaults
+CLI_ACTION=""
+CLI_YES=0
+CLI_USER="debian"
+CLI_PASS="debian"
+CLI_SSH_KEY_ONLY=0
+CLI_STRICT_FW=0
+CLI_OMR_PORTS=0
+CLI_MTU_1500=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --install)      CLI_ACTION="install" ;;
+        --reinstall)    CLI_ACTION="reinstall" ;;
+        --stop)         CLI_ACTION="stop" ;;
+        --status)       CLI_ACTION="status" ;;
+        --revert)       CLI_ACTION="revert" ;;
+        --audit)        CLI_ACTION="audit" ;;
+        --yes|-y)       CLI_YES=1 ;;
+        --user)         CLI_USER="${2:-debian}"; shift ;;
+        --pass|--password) CLI_PASS="${2:-debian}"; shift ;;
+        --ssh-key-only) CLI_SSH_KEY_ONLY=1 ;;
+        --strict-fw)    CLI_STRICT_FW=1 ;;
+        --omr-ports)    CLI_OMR_PORTS=1 ;;
+        --mtu-1500)     CLI_MTU_1500=1 ;;
+        --help|-h)
+            cat << 'HELPEOF'
+Usage: bash setup.sh [OPTIONS]
+  (no args)        Interactive 6-option menu
+  --install        Stage Debian 13 (Option 1, manual reboot)
+  --reinstall      Reset & Reinstall Debian 13 from scratch + auto-reboot (Option 5)
+  --stop           Stop active background installation (Option 2)
+  --status         Show current installation progress/monitor (Option 3)
+  --revert         Revert all changes & restore previous OS/OMR (Option 4)
+  --audit          Run Deep Health & Security Audit (Option 6)
+  --yes, -y        Non-interactive confirmation
+  --user <name>    Target username (default: debian)
+  --pass <pass>    Target password (default: debian)
+  --ssh-key-only   Disable SSH password auth (only if SSH key captured)
+  --strict-fw      Enable default-deny nftables firewall (allows 22, 65222)
+  --omr-ports      Also allow OpenMPTCProuter ports in strict firewall
+  --mtu-1500       Clamp NIC MTU to 1500 on KVM/OCI (helps VPN/OMR tunnels)
+HELPEOF
+            exit 0
+            ;;
+        *) echo "Unknown option: $1 (use --help)"; exit 1 ;;
+    esac
+    shift
+done
+
+detect_virt_type(){
+    local v=""
+    command -v systemd-detect-virt >/dev/null 2>&1 && v=$(systemd-detect-virt 2>/dev/null || true)
+    if [ "$v" = "lxc" ] || { [ -f /run/systemd/container ] && grep -qi 'lxc' /run/systemd/container 2>/dev/null; } || grep -qaz 'container=lxc' /proc/1/environ 2>/dev/null; then
+        echo "lxc"
+        return 0
+    fi
+    echo "kvm"
+}
+
 runq(){
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${UNIT}.service" 2>/dev/null; then
         return 0
@@ -34,6 +94,20 @@ fw_pick(){
     return 1
 }
 
+rebuild_host_grub(){
+    if command -v update-grub >/dev/null 2>&1; then
+        update-grub >/dev/null 2>&1 || true
+    elif command -v grub-mkconfig >/dev/null 2>&1 && [ -d /boot/grub ]; then
+        grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true
+    elif command -v grub2-mkconfig >/dev/null 2>&1; then
+        [ -d /boot/grub2 ] && grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || true
+        local cfg
+        for cfg in /boot/efi/EFI/*/grub.cfg; do
+            [ -f "$cfg" ] && grub2-mkconfig -o "$cfg" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
 bar(){
     local c="${1:-0}" f e b="" i
     [ "$c" -gt 100 ] 2>/dev/null && c=100
@@ -48,7 +122,15 @@ bar(){
 mon(){
     if [ ! -f "$L" ] && [ ! -f "$P" ]; then
         echo "No installation found."
-        read -rp "Press Enter..."
+        [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
+        return
+    fi
+    if [ "$CLI_ACTION" = "status" ] && [ "$CLI_YES" -eq 1 ]; then
+        local st="IDLE" pct=0 stg="None"
+        [ -f "$S" ] && st=$(cat "$S" 2>/dev/null || echo "IDLE")
+        [ -f "$P" ] && IFS='|' read -r pct stg < "$P"
+        echo "Status: $st | Progress: ${pct}% | Stage: $stg"
+        [ -f "$L" ] && tail -n 10 "$L"
         return
     fi
     local d=0
@@ -66,20 +148,20 @@ mon(){
                 echo FAILED > "$S"
             fi
         fi
-        echo "=== Debian 13 ($(uname -m)) Live Monitor (Auto-Debug & Auto-Fix) ==="
+        echo "=== Debian 13 ($(uname -m) | $(detect_virt_type)) Live Monitor ==="
         echo "Status : $st"
         printf "Progress: "; bar "$pct"; echo ""
         echo "Stage  : $stg"
-        echo "SSH    : Ports 22 & 65222 (Protected + Same Keys & Host Keys)"
+        echo "SSH    : Ports 22 & 65222 (Protected + Auto-Captured Keys & Host Keys)"
         echo "------------------------------------------------------------"
         [ -f "$L" ] && tail -n 14 "$L"
         echo "------------------------------------------------------------"
         if [ "$st" = "DONE" ]; then
-            if [ -f "$W/autoreboot" ]; then
-                echo "[100% VERIFIED] Auto-rebooting into fresh Debian 13 installer (5s)..."
-                echo "SSH ports 22 & 65222 + captured keys will come back up automatically after install (~7-12m)."
+            if [ -f "$W/autoreboot" ] || [ "$(detect_virt_type)" = "lxc" ]; then
+                echo "[100% VERIFIED] Auto-rebooting into fresh Debian 13..."
+                echo "SSH ports 22 & 65222 + captured keys will come back up automatically."
             else
-                echo "[100% READY] OMR stopped; SSH 22 & 65222 verified; NO auto-reboot."
+                echo "[100% READY] Previous services stopped; SSH 22 & 65222 verified; NO auto-reboot."
                 echo "Run 'sudo reboot' to install Debian 13, or Option 4 to revert."
             fi
             break
@@ -89,7 +171,7 @@ mon(){
             echo "Check $L or use Option 4 to revert."
             break
         elif [ "$st" = "STOPPED" ]; then
-            echo "[STOPPED] Use Option 4 to revert & restore OMR."
+            echo "[STOPPED] Use Option 4 to revert & restore."
             break
         elif ! runq; then
             echo "Background worker ended ($st)."
@@ -100,7 +182,7 @@ mon(){
         fi
     done
     trap - INT
-    read -rp "Press Enter..."
+    [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
 }
 
 mkw(){
@@ -134,34 +216,6 @@ sp(){
 dbg(){ echo "[$(date '+%F %T')] [AUTO-DEBUG] $*"; }
 fix(){ echo "[$(date '+%F %T')] [AUTO-FIX]   $*"; }
 
-emergency_ssh_guard(){
-    set +e
-    trap - ERR
-    echo "[$(date '+%F %T')] [AUTO-HEAL] Protecting live SSH (22 & 65222) and disarming incomplete boot files..."
-    rm -rf /etc/default/grub.d/zz-debi.cfg /boot/debian-* /boot/debi* 2>/dev/null || true
-    if [ -f "$B/grub/custom.cfg" ]; then
-        cp -a "$B/grub/custom.cfg" /boot/grub/custom.cfg 2>/dev/null || true
-    else
-        rm -f /boot/grub/custom.cfg 2>/dev/null || true
-    fi
-    update-grub >/dev/null 2>&1 || grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true
-    auto_recover_route_after_omr >/dev/null 2>&1 || true
-    ensure_live_ssh_safe >/dev/null 2>&1 || true
-    ensure_live_firewall_safe >/dev/null 2>&1 || true
-    verify_ssh_tcp_ports >/dev/null 2>&1 || true
-    echo "[$(date '+%F %T')] [AUTO-HEAL] Live SSH check: $(ss -tln 2>/dev/null | awk '{print $4}' | grep -E ':(22|65222)$' | tr '\n' ' ')"
-}
-
-fail_now(){
-    echo "$*" > "$E"
-    echo FAILED > "$S"
-    echo "[$(date '+%F %T')] [ERR] $*"
-    emergency_ssh_guard
-    exit 1
-}
-
-trap 'rc=$?; msg="Failed at line $LINENO (exit $rc)"; echo "$msg" > "$E"; echo FAILED > "$S"; echo "[$(date "+%F %T")] [ERR] $msg"; emergency_ssh_guard; exit $rc' ERR
-
 fw_pick(){
     local c
     for c in "$@"; do
@@ -171,6 +225,63 @@ fw_pick(){
         fi
     done
     return 1
+}
+
+rebuild_grub_any(){
+    if command -v update-grub >/dev/null 2>&1; then
+        update-grub >/dev/null 2>&1 || true
+    elif command -v grub-mkconfig >/dev/null 2>&1 && [ -d /boot/grub ]; then
+        grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true
+    elif command -v grub2-mkconfig >/dev/null 2>&1; then
+        [ -d /boot/grub2 ] && grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || true
+        local cfg
+        for cfg in /boot/efi/EFI/*/grub.cfg; do
+            [ -f "$cfg" ] && grub2-mkconfig -o "$cfg" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+install_host_prereqs(){
+    local pm=""
+    if command -v apt-get >/dev/null 2>&1; then pm="apt"
+    elif command -v dnf >/dev/null 2>&1; then pm="dnf"
+    elif command -v yum >/dev/null 2>&1; then pm="yum"
+    elif command -v apk >/dev/null 2>&1; then pm="apk"
+    else fail_now "No supported package manager found (apt-get/dnf/yum/apk)."
+    fi
+
+    dbg "Host package manager detected: $pm"
+    case "$pm" in
+        apt)
+            export DEBIAN_FRONTEND=noninteractive
+            auto_fix_apt_locks
+            local np=() cp
+            for cp in curl:curl cpio:cpio gzip:gzip xz:xz-utils tar:tar python3:python3 fuser:psmisc openssl:openssl; do
+                if ! command -v "${cp%%:*}" >/dev/null 2>&1; then np+=("${cp##*:}"); fi
+            done
+            if [ "${#np[@]}" -gt 0 ]; then
+                apt-get update -qq || true
+                if ! apt-get install -y -qq "${np[@]}"; then
+                    auto_fix_apt_locks
+                    apt-get install -f -y -qq || true
+                    apt-get install -y -qq "${np[@]}"
+                fi
+            fi
+            ;;
+        dnf|yum)
+            local np=() cp
+            for cp in curl:curl cpio:cpio gzip:gzip xz:xz tar:tar python3:python3 fuser:psmisc openssl:openssl; do
+                if ! command -v "${cp%%:*}" >/dev/null 2>&1; then np+=("${cp##*:}"); fi
+            done
+            if [ "${#np[@]}" -gt 0 ]; then
+                "$pm" install -y -q "${np[@]}" >/dev/null 2>&1 || "$pm" install -y "${np[@]}"
+            fi
+            ;;
+        apk)
+            apk update >/dev/null 2>&1 || true
+            apk add --no-cache bash curl cpio gzip xz tar python3 psmisc openssl ca-certificates >/dev/null 2>&1
+            ;;
+    esac
 }
 
 capture_live_ssh_keys(){
@@ -183,7 +294,6 @@ capture_live_ssh_keys(){
             sed 's/^.*command="echo .*Please login as the user.*sleep [0-9]*;exit [0-9]*"[ ,]*//' "$kf" 2>/dev/null | grep -E '^(ssh-|ecdsa-|sk-)' >> "$tmp_k" || true
         fi
     done
-    # Also fetch from Oracle Cloud instance metadata if available
     if command -v curl >/dev/null 2>&1; then
         curl -fsS --max-time 2 -H "Authorization: Bearer Oracle" "http://169.254.169.254/opc/v2/instance/metadata/ssh_authorized_keys" 2>/dev/null | grep -E '^(ssh-|ecdsa-|sk-)' >> "$tmp_k" || true
         curl -fsS --max-time 2 "http://169.254.169.254/opc/v1/instance/metadata/ssh_authorized_keys" 2>/dev/null | grep -E '^(ssh-|ecdsa-|sk-)' >> "$tmp_k" || true
@@ -212,8 +322,8 @@ PubkeyAuthentication yes
 PubkeyAcceptedAlgorithms +ssh-rsa
 SEOF
 
-    if ! grep -Eq '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
-        sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+    if ! grep -Eq '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
+        if [ -f /etc/ssh/sshd_config ]; then sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config; fi
     fi
 
     if ! sshd -t 2>/dev/null; then
@@ -226,26 +336,29 @@ SEOF
     fi
     sshd -t
 
-    if systemctl is-enabled --quiet ssh.socket 2>/dev/null || systemctl is-active --quiet ssh.socket 2>/dev/null; then
-        fix "Detected active ssh.socket on host; overriding socket ports 22 & 65222."
-        mkdir -p /etc/systemd/system/ssh.socket.d
-        cat > /etc/systemd/system/ssh.socket.d/ports-22-65222.conf << 'HSOF'
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-enabled --quiet ssh.socket 2>/dev/null || systemctl is-active --quiet ssh.socket 2>/dev/null; then
+            fix "Detected active ssh.socket on host; overriding socket ports 22 & 65222."
+            mkdir -p /etc/systemd/system/ssh.socket.d
+            cat > /etc/systemd/system/ssh.socket.d/ports-22-65222.conf << 'HSOF'
 [Socket]
 ListenStream=
 ListenStream=22
 ListenStream=65222
 HSOF
-        systemctl daemon-reload 2>/dev/null || true
-        systemctl restart ssh.socket 2>/dev/null || true
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl restart ssh.socket 2>/dev/null || true
+        fi
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service sshd restart 2>/dev/null || true
     fi
-
-    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
 }
 
 ensure_live_firewall_safe(){
     local fw pt
     for fw in "$IP4" "$IP6"; do
-        [ -z "$fw" ] && continue
+        if [ -z "$fw" ]; then continue; fi
         "$fw" -P INPUT ACCEPT 2>/dev/null || true
         "$fw" -P OUTPUT ACCEPT 2>/dev/null || true
         "$fw" -D OUTPUT -j ACCEPT 2>/dev/null || true
@@ -260,6 +373,9 @@ ensure_live_firewall_safe(){
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
         ufw allow 22/tcp >/dev/null 2>&1 || true
         ufw allow 65222/tcp >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --add-port=22/tcp --add-port=65222/tcp >/dev/null 2>&1 || true
     fi
 }
 
@@ -296,7 +412,7 @@ auto_fix_apt_locks(){
             break
         fi
     done
-    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+    command -v dpkg >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
 }
 
 auto_fix_dns_and_time(){
@@ -324,9 +440,10 @@ auto_fix_dns_and_time(){
 }
 
 auto_fix_boot_space(){
+    if [ "${VIRT_TYPE:-kvm}" = "lxc" ]; then return 0; fi
     local boot_mb efi_mb
     boot_mb=$(df -Pm /boot 2>/dev/null | awk 'NR==2{print $4}' || echo 200)
-    if [ "${boot_mb:-200}" -lt 120 ]; then
+    if [ "${boot_mb:-200}" -lt 120 ] && command -v apt-get >/dev/null 2>&1; then
         fix "/boot free space is ${boot_mb}MB (<120MB); cleaning apt cache & old non-running kernels..."
         apt-get clean || true
         local cur_k
@@ -358,7 +475,6 @@ auto_recover_route_after_omr(){
         ip route replace default via "$PGW" dev "$PIF" 2>/dev/null || true
     fi
     if ! ip route get 1.1.1.1 >/dev/null 2>&1; then
-        # Flush high-priority OMR policy rules if any are hijacking lookup
         while read -r prio; do
             [ -n "$prio" ] && [ "$prio" -gt 0 ] && [ "$prio" -lt 32766 ] && ip rule del priority "$prio" 2>/dev/null || true
         done < <(ip rule show 2>/dev/null | awk -F: '{print $1}' | sort -rn || true)
@@ -370,11 +486,46 @@ auto_recover_route_after_omr(){
     ip route get 1.1.1.1 >/dev/null 2>&1 || fail_now "Network route could not be recovered after stopping OMR."
 }
 
+emergency_ssh_guard(){
+    set +e
+    trap - ERR
+    echo "[$(date '+%F %T')] [AUTO-HEAL] Protecting live SSH (22 & 65222) and disarming incomplete boot/stage files..."
+    local mp
+    for mp in /.lxc-new/dev/pts /.lxc-new/dev /.lxc-new/proc /.lxc-new/sys; do
+        mountpoint -q "$mp" 2>/dev/null && umount -lf "$mp" 2>/dev/null || true
+    done
+    rm -rf /.lxc-new /.lxc-swap 2>/dev/null || true
+    if [ "${VIRT_TYPE:-kvm}" != "lxc" ]; then
+        rm -rf /etc/default/grub.d/zz-debi.cfg /boot/debian-* /boot/debi* 2>/dev/null || true
+        if [ -f "$B/grub/custom.cfg" ]; then
+            cp -a "$B/grub/custom.cfg" /boot/grub/custom.cfg 2>/dev/null || true
+        else
+            rm -f /boot/grub/custom.cfg 2>/dev/null || true
+        fi
+        rebuild_grub_any
+    fi
+    auto_recover_route_after_omr >/dev/null 2>&1 || true
+    ensure_live_ssh_safe >/dev/null 2>&1 || true
+    ensure_live_firewall_safe >/dev/null 2>&1 || true
+    verify_ssh_tcp_ports >/dev/null 2>&1 || true
+    echo "[$(date '+%F %T')] [AUTO-HEAL] Live SSH check: $(ss -tln 2>/dev/null | awk '{print $4}' | grep -E ':(22|65222)$' | tr '\n' ' ')"
+}
+
+fail_now(){
+    echo "$*" > "$E"
+    echo FAILED > "$S"
+    echo "[$(date '+%F %T')] [ERR] $*"
+    emergency_ssh_guard
+    exit 1
+}
+
+trap 'rc=$?; msg="Failed at line $LINENO (exit $rc)"; echo "$msg" > "$E"; echo FAILED > "$S"; echo "[$(date "+%F %T")] [ERR] $msg"; emergency_ssh_guard; exit $rc' ERR
+
 : > "$E"
 echo RUNNING > "$S"
 
-sp 2 "Starting Debian 13 ($(uname -m)) staging with Full Auto-Debug (PID $$)"
-sp 5 "Detecting firewall, network routes, UEFI Secure Boot & backing up state..."
+sp 2 "Starting Debian 13 ($(uname -m) | ${VIRT_TYPE:-auto}) staging with Full Auto-Debug (PID $$)"
+sp 5 "Detecting firewall, network (DHCP vs Static), MAC, routes & backing up state..."
 
 IP4=$(fw_pick iptables iptables-legacy || true)
 IP6=$(fw_pick ip6tables ip6tables-legacy || true)
@@ -386,15 +537,32 @@ if [ -z "$PIF" ]; then
     PIF=$(ip -o link show up 2>/dev/null | awk -F': ' '$2!="lo"{print $2; exit}' | cut -d'@' -f1 || true)
 fi
 
-if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi "SecureBoot enabled"; then
-    dbg "NOTICE: UEFI Secure Boot appears ENABLED. Ensure OCI Shielded Secure Boot allows Debian EFI or disable if boot stalls."
+HOST_MAC=""
+HOST_IS_STATIC=0
+HOST_IP4=""
+HOST_GW4="$PGW"
+HOST_IP6=""
+HOST_GW6=""
+if [ -n "$PIF" ]; then
+    if [ -r "/sys/class/net/${PIF}/address" ]; then HOST_MAC=$(cat "/sys/class/net/${PIF}/address" 2>/dev/null || true); fi
+    HOST_IP4=$(ip -4 -o addr show dev "$PIF" scope global 2>/dev/null | awk '{print $4; exit}' || true)
+    HOST_IP6=$(ip -6 -o addr show dev "$PIF" scope global 2>/dev/null | awk '{print $4; exit}' || true)
+    HOST_GW6=$(ip -6 route show default 2>/dev/null | awk '/default/{print $3; exit}' || true)
+    if [ -n "$HOST_IP4" ] && ! ip -4 addr show dev "$PIF" scope global 2>/dev/null | grep -q 'dynamic'; then
+        HOST_IS_STATIC=1
+    fi
+fi
+dbg "Primary NIC: ${PIF:-none} | MAC: ${HOST_MAC:-none} | IPv4: ${HOST_IP4:-none} (static=${HOST_IS_STATIC}) | GW4: ${HOST_GW4:-none}"
+
+if [ "${VIRT_TYPE:-kvm}" != "lxc" ] && command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi "SecureBoot enabled"; then
+    dbg "NOTICE: UEFI Secure Boot is ENABLED."
 fi
 
 mkdir -p "$B/ssh" "$B/grub"
 printf 'IP4_BIN=%q\nIP6_BIN=%q\nPIF=%q\nPGW=%q\n' "$IP4" "$IP6" "$PIF" "$PGW" > "$B/fw.env"
 
 if [ ! -f "$B/.ok" ]; then
-    cp -a /etc/ssh/sshd_config "$B/ssh/sshd_config"
+    if [ -f /etc/ssh/sshd_config ]; then cp -a /etc/ssh/sshd_config "$B/ssh/sshd_config"; fi
     if [ -d /etc/ssh/sshd_config.d ]; then cp -a /etc/ssh/sshd_config.d "$B/ssh/sshd_config.d"; fi
     if [ -f /root/.ssh/authorized_keys ]; then cp -a /root/.ssh/authorized_keys "$B/ssh/root_authorized_keys"; fi
     if [ -f /etc/default/grub ]; then cp -a /etc/default/grub "$B/grub/grub"; fi
@@ -404,7 +572,7 @@ if [ ! -f "$B/.ok" ]; then
     if [ -e /etc/resolv.conf ]; then cp -P /etc/resolv.conf "$B/resolv.conf" 2>/dev/null || true; fi
     ip route show > "$B/routes.orig" 2>/dev/null || true
     ip rule show > "$B/iprules.orig" 2>/dev/null || true
-    if mountpoint -q /boot/efi 2>/dev/null; then
+    if [ "${VIRT_TYPE:-kvm}" != "lxc" ] && mountpoint -q /boot/efi 2>/dev/null; then
         tar -czf "$B/efi.tar.gz" -C /boot/efi . 2>/dev/null || true
     fi
     touch "$B/.ok"
@@ -418,7 +586,7 @@ capture_live_ssh_keys
 ensure_live_ssh_safe
 sp 22 "Live SSH verified on 22 & 65222."
 
-sp 24 "Clearing Shorewall and locking SSH firewall rules..."
+sp 24 "Clearing Shorewall/host blocks and locking SSH firewall rules..."
 touch "$B/omr_svc" "$B/omr_tmr"
 for sw in shorewall shorewall6; do
     if command -v "$sw" >/dev/null 2>&1; then
@@ -430,14 +598,16 @@ ensure_live_firewall_safe
 
 sp 28 "Stopping OpenMPTCProuter timers, services, tunnels & checking default route..."
 RX='^(omr|openmptcprouter|shadowsocks|ss-server|glorytun|mlvpn|dsvpn|openvpn|wg-quick|v2ray|xray|6tunnel|tayga|tinyproxy|iperf3|unbound|fail2ban)'
-while IFS= read -r u; do
-    if [ -n "$u" ]; then echo "$u" >> "$B/omr_tmr"; echo "Stopping $u"; systemctl stop "$u" 2>/dev/null || true; fi
-done < <(systemctl list-units --type=timer --state=active --no-legend 2>/dev/null | awk '{print $1}' | grep -Ei "$RX" || true)
-while IFS= read -r u; do
-    if [ -n "$u" ]; then echo "$u" >> "$B/omr_svc"; echo "Stopping $u"; systemctl stop "$u" 2>/dev/null || true; fi
-done < <(systemctl list-units --type=service --state=active,activating --no-legend 2>/dev/null | awk '{print $1}' | grep -Ei "$RX" || true)
-sort -u "$B/omr_svc" -o "$B/omr_svc"
-sort -u "$B/omr_tmr" -o "$B/omr_tmr"
+if command -v systemctl >/dev/null 2>&1; then
+    while IFS= read -r u; do
+        if [ -n "$u" ]; then echo "$u" >> "$B/omr_tmr"; echo "Stopping $u"; systemctl stop "$u" 2>/dev/null || true; fi
+    done < <(systemctl list-units --type=timer --state=active --no-legend 2>/dev/null | awk '{print $1}' | grep -Ei "$RX" || true)
+    while IFS= read -r u; do
+        if [ -n "$u" ]; then echo "$u" >> "$B/omr_svc"; echo "Stopping $u"; systemctl stop "$u" 2>/dev/null || true; fi
+    done < <(systemctl list-units --type=service --state=active,activating --no-legend 2>/dev/null | awk '{print $1}' | grep -Ei "$RX" || true)
+    sort -u "$B/omr_svc" -o "$B/omr_svc"
+    sort -u "$B/omr_tmr" -o "$B/omr_tmr"
+fi
 
 while IFS= read -r nif; do
     if [ -n "$nif" ] && [ "$nif" != "$PIF" ]; then echo "Down $nif"; ip link set "$nif" down 2>/dev/null || true; fi
@@ -446,32 +616,16 @@ done < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 |
 auto_recover_route_after_omr
 auto_fix_dns_and_time
 verify_ssh_tcp_ports || dbg "WARN: One local SSH port probe failed; check sshd."
-sp 34 "OpenMPTCProuter stopped safely; route, SSH & DNS active."
+sp 34 "Services stopped safely; route, SSH & DNS active."
 
-sp 37 "Checking prerequisites, APT locks & /boot space..."
-export DEBIAN_FRONTEND=noninteractive
-auto_fix_apt_locks
+sp 37 "Installing prerequisites & checking /boot space..."
+install_host_prereqs
 auto_fix_boot_space
-NP=()
-for cp in curl:curl cpio:cpio gzip:gzip xz:xz-utils tar:tar python3:python3 fuser:psmisc openssl:openssl; do
-    if ! command -v "${cp%%:*}" >/dev/null 2>&1; then NP+=("${cp##*:}"); fi
-done
-if [ "${#NP[@]}" -gt 0 ]; then
-    apt-get update -qq || true
-    if ! apt-get install -y -qq "${NP[@]}"; then
-        fix "Retrying prerequisite install after dpkg --configure -a and -f install..."
-        auto_fix_apt_locks
-        apt-get install -f -y -qq || true
-        apt-get install -y -qq "${NP[@]}"
-    fi
-fi
 
 sp 42 "Archiving captured SSH public keys, server host keys & existing users..."
 TK="$W/keys.pub"
 : > "$TK"
-if [ -s "$CAPTURED_KEYS" ]; then
-    cp -f "$CAPTURED_KEYS" "$TK"
-fi
+if [ -s "$CAPTURED_KEYS" ]; then cp -f "$CAPTURED_KEYS" "$TK"; fi
 for kf in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
     if [ -f "$kf" ]; then
         sed 's/^.*command="echo .*Please login as the user.*sleep [0-9]*;exit [0-9]*"[ ,]*//' "$kf" 2>/dev/null | grep -E '^(ssh-|ecdsa-|sk-)' >> "$TK" || true
@@ -481,11 +635,12 @@ awk 'NF && !seen[$0]++' "$TK" > "${TK}.tmp" && mv "${TK}.tmp" "$TK"
 chmod 600 "$TK"
 cp -f "$TK" "$CAPTURED_KEYS" && chmod 600 "$CAPTURED_KEYS"
 KB64=""
+HAS_VALID_KEYS=0
 if [ -s "$TK" ]; then
     KB64=$(base64 -w0 "$TK")
+    HAS_VALID_KEYS=1
 fi
 
-# Generate SHA-512 crypt hash so plaintext password is NEVER embedded into persistent scripts
 PASS_HASH=""
 if command -v openssl >/dev/null 2>&1; then
     PASS_HASH=$(printf '%s\n' "$TARGET_PASS" | openssl passwd -6 -stdin 2>/dev/null || true)
@@ -493,7 +648,7 @@ fi
 if [ -z "$PASS_HASH" ]; then
     PASS_HASH=$(python3 -c 'import crypt,sys; print(crypt.crypt(sys.stdin.read().rstrip("\n"), crypt.mksalt(crypt.METHOD_SHA512)))' <<< "$TARGET_PASS" 2>/dev/null || true)
 fi
-[ -z "$PASS_HASH" ] && fail_now "Could not generate SHA-512 password hash."
+if [ -z "$PASS_HASH" ]; then fail_now "Could not generate SHA-512 password hash."; fi
 PHB64=$(printf '%s' "$PASS_HASH" | base64 -w0)
 
 HB64=""
@@ -501,7 +656,6 @@ if compgen -G "/etc/ssh/ssh_host_*" >/dev/null; then
     HB64=$( (cd /etc/ssh && tar -czf - ssh_host_*) | base64 -w0 )
 fi
 
-# Archive all existing non-system users (e.g., ubuntu) so they survive into Debian 13
 USERS_SPEC="$W/extra_users.tsv"
 : > "$USERS_SPEC"
 while IFS=: read -r uname _ uid gid _ home_dir shell_bin; do
@@ -521,12 +675,16 @@ EUB64=$(base64 -w0 "$USERS_SPEC")
 
 sp 46 "Keys & user manifest archived ($(wc -l < "$TK" | tr -d ' ') pubkeys)."
 
-sp 50 "Building Debian 13 dual-SSH guard, wildcard network & first-boot optimizer..."
+sp 50 "Building Debian 13 dual-SSH guard, static/DHCP network & first-boot optimizer..."
 {
 echo '#!/usr/bin/env bash'
 echo 'set -u'
 printf 'TARGET_USER=%q\nPASS_HASH_B64=%q\nKEYS_B64=%q\nHOSTKEYS_B64=%q\nEXTRA_USERS_B64=%q\n' \
     "$TARGET_USER" "$PHB64" "$KB64" "$HB64" "$EUB64"
+printf 'HOST_IS_STATIC=%q\nHOST_MAC=%q\nHOST_IP4=%q\nHOST_GW4=%q\nHOST_IP6=%q\nHOST_GW6=%q\n' \
+    "$HOST_IS_STATIC" "$HOST_MAC" "$HOST_IP4" "$HOST_GW4" "$HOST_IP6" "$HOST_GW6"
+printf 'SSH_KEY_ONLY=%q\nSTRICT_FW=%q\nOMR_PORTS=%q\n' \
+    "${SSH_KEY_ONLY:-0}" "${STRICT_FW:-0}" "${OMR_PORTS:-0}"
 cat << 'BEOF'
 mkdir -p /run/sshd /etc/ssh/sshd_config.d /root/.ssh /etc/systemd/system-generators
 chmod 700 /root /root/.ssh 2>/dev/null || chmod 700 /root/.ssh
@@ -544,8 +702,31 @@ mkdir -p /var/lib
 touch /var/lib/debian13-sources.verified
 fi
 
-# Wildcard OCI DHCP fallback network config (protects against ens3 vs enp0s3 vs eth0 rename)
+# Network fallback: static MAC-matched profile (if static VPS) + wildcard DHCP fallback
 mkdir -p /etc/systemd/network /etc/systemd/resolved.conf.d
+if [ "${HOST_IS_STATIC:-0}" = "1" ] && [ -n "${HOST_MAC:-}" ] && [ -n "${HOST_IP4:-}" ]; then
+    {
+        echo "[Match]"
+        echo "MACAddress=${HOST_MAC}"
+        echo ""
+        echo "[Network]"
+        echo "Address=${HOST_IP4}"
+        if [[ "${HOST_IP4}" != */32 ]] && [ -n "${HOST_GW4:-}" ]; then
+            echo "Gateway=${HOST_GW4}"
+        fi
+        if [ -n "${HOST_IP6:-}" ]; then
+            echo "Address=${HOST_IP6}"
+            if [ -n "${HOST_GW6:-}" ]; then echo "Gateway=${HOST_GW6}"; fi
+        fi
+        echo "DNS=1.1.1.1 8.8.8.8"
+        if [[ "${HOST_IP4}" == */32 ]] && [ -n "${HOST_GW4:-}" ]; then
+            echo ""
+            echo "[Route]"
+            echo "Gateway=${HOST_GW4}"
+            echo "GatewayOnLink=yes"
+        fi
+    } > /etc/systemd/network/90-static-fallback.network
+fi
 cat > /etc/systemd/network/99-oci-dhcp-fallback.network << 'NWFEOF'
 [Match]
 Type=ether
@@ -574,7 +755,6 @@ if [ -n "$HOSTKEYS_B64" ] && [ ! -f /etc/ssh/.hostkeys-restored ]; then
     touch /etc/ssh/.hostkeys-restored
 fi
 
-# Apply SHA-512 password hash safely (no plaintext stored)
 RP_HASH=$(printf '%s' "$PASS_HASH_B64" | base64 -d)
 if [ -n "$RP_HASH" ]; then
     printf 'root:%s\n' "$RP_HASH" | chpasswd -e 2>/dev/null || true
@@ -583,7 +763,6 @@ if [ -n "$RP_HASH" ]; then
     fi
 fi
 
-# Recreate preserved non-system users (e.g., ubuntu) + sudo + SSH keys
 if [ -n "$EXTRA_USERS_B64" ]; then
     mkdir -p /etc/sudoers.d
     while IFS='|' read -r eu_name eu_uid eu_gid eu_home eu_shell eu_sudo eu_kb64; do
@@ -626,11 +805,19 @@ if [ -n "$KEYS_B64" ]; then
     fi
 fi
 
-cat > /etc/ssh/sshd_config.d/00-dual-ssh-ports.conf << 'DSOF'
+# Key-only SSH hardening ONLY if at least 1 valid SSH public key is present
+SSH_PW_AUTH="yes"
+SSH_ROOT_LOGIN="yes"
+if [ "${SSH_KEY_ONLY:-0}" = "1" ] && { [ -s /root/.ssh/authorized_keys ] || [ -s "/home/${TARGET_USER}/.ssh/authorized_keys" ]; }; then
+    SSH_PW_AUTH="no"
+    SSH_ROOT_LOGIN="prohibit-password"
+fi
+
+cat > /etc/ssh/sshd_config.d/00-dual-ssh-ports.conf << DSOF
 Port 22
 Port 65222
-PermitRootLogin yes
-PasswordAuthentication yes
+PermitRootLogin ${SSH_ROOT_LOGIN}
+PasswordAuthentication ${SSH_PW_AUTH}
 PubkeyAuthentication yes
 PubkeyAcceptedAlgorithms +ssh-rsa
 DSOF
@@ -642,7 +829,7 @@ if ! sshd -t 2>/dev/null; then
     sed -i '/^PubkeyAcceptedAlgorithms/d' /etc/ssh/sshd_config.d/00-dual-ssh-ports.conf
 fi
 if ! sshd -t 2>/dev/null; then
-    printf 'Port 22\nPort 65222\nPermitRootLogin yes\nPasswordAuthentication yes\nPubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/00-dual-ssh-ports.conf
+    printf 'Port 22\nPort 65222\nPermitRootLogin %s\nPasswordAuthentication %s\nPubkeyAuthentication yes\n' "$SSH_ROOT_LOGIN" "$SSH_PW_AUTH" > /etc/ssh/sshd_config.d/00-dual-ssh-ports.conf
 fi
 
 mkdir -p /etc/systemd/system/ssh.socket.d
@@ -653,9 +840,31 @@ ListenStream=22
 ListenStream=65222
 SSOF
 
-# Persistent nftables rules allowing 22 & 65222 across every reboot
+# Persistent nftables rules (open or strict default-deny with safe ports allowlist)
 if command -v nft >/dev/null 2>&1; then
-cat > /etc/nftables.conf << 'NFEOF'
+    if [ "${STRICT_FW:-0}" = "1" ]; then
+        {
+            echo '#!/usr/sbin/nft -f'
+            echo 'flush ruleset'
+            echo 'table inet filter {'
+            echo '    chain input {'
+            echo '        type filter hook input priority filter; policy drop;'
+            echo '        iif lo accept'
+            echo '        ct state established,related accept'
+            echo '        ip protocol icmp accept'
+            echo '        ip6 nexthdr icmpv6 accept'
+            echo '        tcp dport { 22, 65222 } accept'
+            if [ "${OMR_PORTS:-0}" = "1" ]; then
+                echo '        tcp dport { 80, 443, 65001, 65101, 65280 } accept'
+                echo '        udp dport { 1194, 51820, 65001, 65101 } accept'
+            fi
+            echo '    }'
+            echo '    chain forward { type filter hook forward priority filter; policy accept; }'
+            echo '    chain output  { type filter hook output priority filter; policy accept; }'
+            echo '}'
+        } > /etc/nftables.conf
+    else
+        cat > /etc/nftables.conf << 'NFEOF'
 #!/usr/sbin/nft -f
 flush ruleset
 table inet filter {
@@ -673,8 +882,9 @@ table inet filter {
     }
 }
 NFEOF
-chmod 755 /etc/nftables.conf
-systemctl enable nftables.service 2>/dev/null || true
+    fi
+    chmod 755 /etc/nftables.conf
+    systemctl enable nftables.service 2>/dev/null || true
 fi
 
 cat > /etc/systemd/system/dual-ssh-guard.service << 'SVOF'
@@ -766,17 +976,29 @@ lg(){ echo "[$(date '+%F %T')] $*"; }
 lg "=== Starting Debian 13 First-Boot Update & VPS Optimization ==="
 OEOF
 {
-    printf 'DEB_ARCH=%q\nSERIAL_DEV=%q\nSERIAL_CON=%q\n' "$DEB_ARCH" "$SERIAL_DEV" "$SERIAL_CON"
+    printf 'DEB_ARCH=%q\nSERIAL_DEV=%q\nSERIAL_CON=%q\nCLAMP_MTU_1500=%q\nSTRICT_FW=%q\n' \
+        "$DEB_ARCH" "$SERIAL_DEV" "$SERIAL_CON" "${CLAMP_MTU_1500:-0}" "${STRICT_FW:-0}"
 } >> "$W/debian13-firstboot-optimize.sh"
 cat >> "$W/debian13-firstboot-optimize.sh" << 'OEOF2'
 
-# Silence systemd-ssh-generator AF_VSOCK console/dmesg errors cleanly & fix sudoers permissions
+# Clean up any LXC swap & KVM staging leftovers automatically
+rm -rf /.old-os /.lxc-new /.lxc-swap /opt/debian13-migration /var/backups/debian13-migration /etc/default/grub.d/zz-debi.cfg /boot/debian-* /boot/debi* 2>/dev/null || true
+for gcfg in /boot/grub/custom.cfg /boot/grub2/custom.cfg; do
+    if [ -f "$gcfg" ] && grep -qE "menuentry .*Debian Installer|--id debi" "$gcfg" 2>/dev/null; then
+        rm -f "$gcfg" 2>/dev/null || true
+    fi
+done
+
+IS_LXC=0
+if systemd-detect-virt 2>/dev/null | grep -qi '^lxc$' || { [ -f /run/systemd/container ] && grep -qi 'lxc' /run/systemd/container 2>/dev/null; } || grep -qaz 'container=lxc' /proc/1/environ 2>/dev/null; then
+    IS_LXC=1
+fi
+
 mkdir -p /etc/systemd/system-generators
 ln -sf /dev/null /etc/systemd/system-generators/systemd-ssh-generator 2>/dev/null || true
 systemctl mask sshd-vsock.socket sshd-unix-local.socket 2>/dev/null || true
 chmod 440 /etc/sudoers.d/* 2>/dev/null || true
 
-# Prefer IPv4 in getaddrinfo when no global IPv6 default route exists (prevents wget/apt IPv6 hangs)
 if [ -z "$(ip -6 route show default 2>/dev/null)" ]; then
     grep -q '^precedence ::ffff:0:0/96  100' /etc/gai.conf 2>/dev/null || echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
 fi
@@ -800,7 +1022,11 @@ apt-get update -y || { sleep 5; apt-get update -y; }
 apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" full-upgrade || true
 
 lg "Installing essential VPS packages (with per-package fallback)..."
-PKGS=(curl wget git htop btop nano vim tmux screen unzip zip tar jq net-tools dnsutils iproute2 iputils-ping mtr-tiny lsof rsync ca-certificates gnupg lsb-release sudo bash-completion chrony fail2ban python3-systemd unattended-upgrades apt-listchanges nftables irqbalance)
+PKGS=(curl wget git htop btop nano vim tmux screen unzip zip tar jq net-tools dnsutils iproute2 iputils-ping mtr-tiny lsof rsync ca-certificates gnupg lsb-release sudo bash-completion chrony fail2ban python3-systemd unattended-upgrades apt-listchanges nftables irqbalance apparmor apparmor-utils)
+if [ "$IS_LXC" -eq 0 ] && [ "$DEB_ARCH" = "amd64" ]; then
+    if grep -q 'GenuineIntel' /proc/cpuinfo 2>/dev/null; then PKGS+=(intel-microcode); fi
+    if grep -q 'AuthenticAMD' /proc/cpuinfo 2>/dev/null; then PKGS+=(amd64-microcode); fi
+fi
 if ! apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${PKGS[@]}"; then
     lg "Batch install hit an issue; installing packages individually..."
     for p in "${PKGS[@]}"; do
@@ -808,7 +1034,7 @@ if ! apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::=
     done
 fi
 
-lg "Applying BBR, kernel network tuning, ulimits & OCI serial console..."
+lg "Applying BBR, kernel security/network tuning & ulimits..."
 cat > /etc/sysctl.d/99-vps-tuning.conf << 'SYOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -820,6 +1046,11 @@ net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 87380 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+kernel.kptr_restrict = 1
+kernel.dmesg_restrict = 1
 vm.swappiness = 10
 fs.file-max = 1048576
 SYOF
@@ -833,22 +1064,43 @@ root soft nofile 1048576
 root hard nofile 1048576
 LMEOF
 
-# Auto-create 2G swapfile if total RAM < 4GB, no active swap, and >= 8GB disk free
-ram_mb=$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 4096)
-disk_gb=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G","",$4); print $4}' || echo 0)
-if [ "${ram_mb:-4096}" -lt 4096 ] && [ -z "$(swapon --show --noheadings 2>/dev/null)" ] && [ "${disk_gb:-0}" -ge 8 ] && [ ! -f /swapfile ]; then
-    lg "Low RAM (${ram_mb}MB) detected; creating 2G swapfile..."
-    fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
-    chmod 600 /swapfile
-    mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1 || true
-    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+# Optional OCI MTU 9000 -> 1500 clamp on KVM
+if [ "$IS_LXC" -eq 0 ] && [ "${CLAMP_MTU_1500:-0}" = "1" ]; then
+    lg "Clamping primary NIC MTU to 1500..."
+    if [ -f /etc/systemd/network/99-oci-dhcp-fallback.network ]; then
+        sed -i 's/UseMTU=yes/UseMTU=no/' /etc/systemd/network/99-oci-dhcp-fallback.network || true
+        printf '\n[Link]\nMTUBytes=1500\n' >> /etc/systemd/network/99-oci-dhcp-fallback.network
+    fi
+    for nic in $(ip -o link show up 2>/dev/null | awk -F': ' '$2!="lo"{print $2}' | cut -d'@' -f1); do
+        ip link set dev "$nic" mtu 1500 2>/dev/null || true
+    done
 fi
 
-if [ -f /etc/default/grub ]; then
-    if ! grep -q "${SERIAL_DEV}" /etc/default/grub; then
-        sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"${SERIAL_CON}\"|" /etc/default/grub || true
+if [ "$IS_LXC" -eq 0 ]; then
+    ram_mb=$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 4096)
+    disk_gb=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G","",$4); print $4}' || echo 0)
+    if [ "${ram_mb:-4096}" -lt 4096 ] && [ -z "$(swapon --show --noheadings 2>/dev/null)" ] && [ "${disk_gb:-0}" -ge 8 ] && [ ! -f /swapfile ]; then
+        lg "Low RAM (${ram_mb}MB) detected; creating 2G swapfile..."
+        fallocate -l 2G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+        chmod 600 /swapfile
+        mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1 || true
+        grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fi
+
+    if [ -f /etc/default/grub ]; then
+        if ! grep -q "${SERIAL_DEV}" /etc/default/grub; then
+            sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"${SERIAL_CON}\"|" /etc/default/grub || true
+        fi
         update-grub >/dev/null 2>&1 || true
     fi
+
+    # Auto-purge superseded installer kernel if newer Debian kernel is installed & grub succeeded
+    if [ "$(dpkg-query -W -f='${Package}\n' 'linux-image-[0-9]*' 2>/dev/null | wc -l || echo 1)" -gt 1 ]; then
+        apt-get autoremove --purge -y >/dev/null 2>&1 || true
+        update-grub >/dev/null 2>&1 || true
+    fi
+else
+    apt-get autoremove -y >/dev/null 2>&1 || true
 fi
 
 mkdir -p /etc/systemd/journald.conf.d
@@ -859,8 +1111,11 @@ MaxRetentionSec=14day
 JROF
 systemctl restart systemd-journald 2>/dev/null || true
 systemctl enable --now chrony 2>/dev/null || true
-systemctl enable --now fstrim.timer 2>/dev/null || true
-systemctl enable --now irqbalance 2>/dev/null || true
+if [ "$IS_LXC" -eq 0 ]; then
+    systemctl enable --now fstrim.timer 2>/dev/null || true
+    systemctl enable --now irqbalance 2>/dev/null || true
+    systemctl enable --now apparmor 2>/dev/null || true
+fi
 
 cat > /etc/apt/apt.conf.d/20auto-upgrades << 'UAOF'
 APT::Periodic::Update-Package-Lists "1";
@@ -885,18 +1140,30 @@ F2OF
 systemctl enable --now fail2ban 2>/dev/null || true
 fi
 
-apt-get autoremove -y >/dev/null 2>&1 || true
 apt-get autoclean -y >/dev/null 2>&1 || true
 /usr/local/sbin/ensure-dual-ssh.sh || true
+
+live_ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4; exit}' || echo unknown)
+boot_fw="BIOS"
+[ -d /sys/firmware/efi ] && boot_fw="UEFI"
+aa_stat="inactive"
+command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null && aa_stat="active"
 
 {
     echo "=========================================="
     echo " Debian 13 (Trixie) ${DEB_ARCH} - Ready"
     echo "=========================================="
     grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release 2>/dev/null || true
-    echo "Kernel : $(uname -r) ($(uname -m))"
+    echo "IP     : ${live_ip}"
+    echo "Kernel : $(uname -r) ($(uname -m) | ${boot_fw})"
+    if [ "$IS_LXC" -eq 1 ]; then
+        echo "Virt   : LXC | TUN/TAP (/dev/net/tun): $([ -c /dev/net/tun ] && echo OK || echo MISSING)"
+    else
+        echo "Virt   : KVM/VM | AppArmor: ${aa_stat}"
+    fi
     echo "TCP CC : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
     echo "Swap   : $(swapon --show --noheadings --bytes 2>/dev/null | awk '{printf "%.1fG ", $3/1073741824}' || echo none)"
+    echo "FW     : $([ "${STRICT_FW:-0}" = "1" ] && echo 'Strict Drop (22,65222 open)' || echo 'Open Accept (22,65222)')"
     echo "SSH    : $(ss -tln 2>/dev/null | awk '{print $4}' | grep -E ':(22|65222)$' | tr '\n' ' ')"
     echo "=========================================="
 } > /var/log/debian13-status.txt
@@ -970,8 +1237,333 @@ else
 fi
 CEOF
 chmod 755 "$W/bin/cpio"
-sp 60 "Payloads, wildcard network & initrd injector ready."
+sp 60 "Payloads, static/DHCP network & initrd injector ready."
 
+if [ -z "${DEB_ARCH:-}" ]; then
+    case "$(uname -m)" in
+        aarch64|arm64) DEB_ARCH="arm64"; SERIAL_DEV="ttyAMA0"; SERIAL_CON="console=ttyAMA0,115200 console=tty0" ;;
+        x86_64|amd64)  DEB_ARCH="amd64"; SERIAL_DEV="ttyS0";   SERIAL_CON="console=ttyS0,115200 console=tty0" ;;
+        *) fail_now "Unsupported architecture: $(uname -m)" ;;
+    esac
+fi
+
+if [ -z "${VIRT_TYPE:-}" ]; then
+    if systemd-detect-virt 2>/dev/null | grep -qi '^lxc$' || { [ -f /run/systemd/container ] && grep -qi 'lxc' /run/systemd/container 2>/dev/null; } || grep -qaz 'container=lxc' /proc/1/environ 2>/dev/null; then
+        VIRT_TYPE="lxc"
+    else
+        VIRT_TYPE="kvm"
+    fi
+fi
+
+select_fastest_debian_mirror(){
+    local m best_m="https://deb.debian.org/debian" best_t="99.0" t
+    for m in "https://deb.debian.org/debian" "https://cdn-aws.deb.debian.org/debian" "http://deb.debian.org/debian"; do
+        t=$(curl -fsS -o /dev/null --max-time 3 -w '%{time_total}' "${m}/dists/trixie/Release" 2>/dev/null || echo "99.0")
+        if awk -v a="$t" -v b="$best_t" 'BEGIN{exit !(a<b)}'; then
+            best_t="$t"; best_m="$m"
+        fi
+    done
+    dbg "Fastest Debian mirror probe: ${best_m} (${best_t}s)"
+    echo "$best_m"
+}
+
+ensure_debootstrap_available(){
+    if command -v debootstrap >/dev/null 2>&1; then return 0; fi
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get install -y -qq debootstrap busybox-static >/dev/null 2>&1 || apt-get install -y -qq debootstrap busybox >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q epel-release >/dev/null 2>&1 || true
+        dnf install -y -q debootstrap busybox >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q epel-release >/dev/null 2>&1 || true
+        yum install -y -q debootstrap busybox >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache debootstrap busybox-static perl >/dev/null 2>&1 || true
+    fi
+}
+
+run_lxc_debian13(){
+    local lxc_new="/.lxc-new" lxc_swap="/.lxc-swap"
+    sp 62 "LXC container mode (${DEB_ARCH}): checking /dev/net/tun, static busybox & nesting..."
+
+    local tun_before="MISSING"
+    if [ -c /dev/net/tun ]; then tun_before="OK"; fi
+    dbg "LXC /dev/net/tun status: ${tun_before} (Proxmox host CT config will NOT be touched)"
+
+    local kmaj
+    kmaj=$(uname -r | awk -F. '{print $1}')
+    if [ "${kmaj:-0}" -lt 4 ]; then
+        fail_now "Host kernel $(uname -r) is too old for Debian 13."
+    fi
+
+    ensure_debootstrap_available
+    command -v debootstrap >/dev/null 2>&1 || fail_now "debootstrap not available on this host."
+
+    local bb_src="" b
+    for b in /bin/busybox.static /usr/bin/busybox.static /bin/busybox /usr/bin/busybox; do
+        if [ -x "$b" ] && ldd "$b" 2>&1 | grep -qiE 'not a dynamic executable|statically linked|not a valid dynamic program'; then
+            bb_src="$b"; break
+        fi
+    done
+    [ -n "$bb_src" ] || fail_now "Static busybox not available (required for safe atomic LXC rootfs swap)."
+
+    local lxc_if="${PIF:-eth0}" lxc_ip4="${HOST_IP4:-}" lxc_gw="${HOST_GW4:-}" lxc_ip6="${HOST_IP6:-}" lxc_gw6="${HOST_GW6:-}"
+    mkdir -p "$B/lxc_net"
+    if [ -f /etc/network/interfaces ]; then cp -a /etc/network/interfaces "$B/lxc_net/"; fi
+    if [ -d /etc/network/interfaces.d ]; then cp -a /etc/network/interfaces.d "$B/lxc_net/"; fi
+    if [ -d /etc/netplan ]; then cp -a /etc/netplan "$B/lxc_net/"; fi
+    if [ -d /etc/systemd/network ]; then cp -a /etc/systemd/network "$B/lxc_net/"; fi
+    dbg "Captured LXC network: iface=${lxc_if} ip4=${lxc_ip4:-dhcp} gw4=${lxc_gw:-none}"
+
+    if [ ! -e /usr/share/debootstrap/scripts/trixie ]; then
+        ln -sf /usr/share/debootstrap/scripts/sid /usr/share/debootstrap/scripts/trixie
+    fi
+    local kr_opt="--no-check-gpg" kr_pkg kr_deb
+    kr_pkg=$(curl -fsSL "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/" 2>/dev/null | grep -oE 'debian-archive-keyring_[0-9][^"]*_all\.deb' | sort -V | tail -n1 || true)
+    if [ -n "$kr_pkg" ] && command -v dpkg-deb >/dev/null 2>&1; then
+        kr_deb="${W}/${kr_pkg}"
+        if curl -fsSL "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/${kr_pkg}" -o "$kr_deb" 2>/dev/null; then
+            mkdir -p "${W}/kr_tmp"
+            if dpkg-deb -x "$kr_deb" "${W}/kr_tmp" >/dev/null 2>&1 && [ -f "${W}/kr_tmp/usr/share/keyrings/debian-archive-keyring.gpg" ]; then
+                cp -f "${W}/kr_tmp/usr/share/keyrings/debian-archive-keyring.gpg" "${W}/debian-archive-keyring.gpg"
+                kr_opt="--keyring=${W}/debian-archive-keyring.gpg"
+            fi
+            rm -rf "${W}/kr_tmp" "$kr_deb"
+        fi
+    fi
+
+    local deb_path="$PATH"
+    if ! mknod "${W}/.tdev" c 1 3 2>/dev/null; then
+        fix "Unprivileged LXC mknod restricted; enabling safe mknod wrapper for debootstrap."
+        cat > "$W/bin/mknod" << 'MKEOF'
+#!/usr/bin/env bash
+exit 0
+MKEOF
+        chmod 755 "$W/bin/mknod"
+        deb_path="$W/bin:$PATH"
+    fi
+    rm -f "${W}/.tdev"
+
+    local mp
+    for mp in "${lxc_new}/dev/pts" "${lxc_new}/dev" "${lxc_new}/proc" "${lxc_new}/sys"; do
+        mountpoint -q "$mp" 2>/dev/null && umount -lf "$mp" 2>/dev/null || true
+    done
+    rm -rf "$lxc_new" "$lxc_swap"
+    mkdir -p "$lxc_new" "$lxc_swap"
+
+    mkdir -p "${W}/.tproc"
+    if ! mount -t proc proc "${W}/.tproc" 2>/dev/null; then
+        rmdir "${W}/.tproc" 2>/dev/null || true
+        fail_now "LXC container blocked mount (/proc). Proxmox host needs features: nesting=1. Live OS & /dev/net/tun untouched."
+    fi
+    umount -lf "${W}/.tproc" 2>/dev/null || true
+    rmdir "${W}/.tproc" 2>/dev/null || true
+
+    local deb_mirror
+    deb_mirror=$(select_fastest_debian_mirror)
+    sp 65 "Bootstrapping Debian 13 (trixie ${DEB_ARCH}) LXC rootfs from ${deb_mirror}..."
+
+    (
+        PATH="$deb_path" debootstrap --arch="$DEB_ARCH" "$kr_opt" trixie "$lxc_new" "$deb_mirror"
+    ) &
+    local db_pid=$!
+    local pct=66
+    while kill -0 "$db_pid" 2>/dev/null; do
+        if [ "$pct" -lt 79 ]; then pct=$((pct + 1)); fi
+        sp "$pct" "Bootstrapping Debian 13 (trixie ${DEB_ARCH}) LXC packages..."
+        sleep 3
+    done
+    wait "$db_pid" || fail_now "debootstrap failed inside LXC (review $L)."
+
+    sp 81 "Configuring Debian 13 LXC chroot, networking, SSH (22 & 65222) & keys..."
+    cat > "${lxc_new}/etc/apt/sources.list" << 'LAPTEOF'
+deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware
+deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
+LAPTEOF
+
+    local hn
+    hn=$(cat /etc/hostname 2>/dev/null | tr -d ' \t\r\n' || true)
+    if [ -z "$hn" ]; then hn="debian13-lxc"; fi
+    printf '%s\n' "$hn" > "${lxc_new}/etc/hostname"
+    cat > "${lxc_new}/etc/hosts" << LHOSTEOF
+127.0.0.1 localhost
+127.0.1.1 ${hn}
+::1 localhost ip6-localhost ip6-loopback
+LHOSTEOF
+
+    cat > "${lxc_new}/etc/fstab" << 'LFSTAB'
+# LXC container root filesystem is mounted by Proxmox host
+proc /proc proc defaults 0 0
+LFSTAB
+
+    cat > "${lxc_new}/usr/sbin/policy-rc.d" << 'LPOL'
+#!/bin/sh
+exit 101
+LPOL
+    chmod 755 "${lxc_new}/usr/sbin/policy-rc.d"
+
+    rm -f "${lxc_new}/etc/resolv.conf"
+    if [ -s /etc/resolv.conf ]; then
+        cp -L /etc/resolv.conf "${lxc_new}/etc/resolv.conf" 2>/dev/null || printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${lxc_new}/etc/resolv.conf"
+    else
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "${lxc_new}/etc/resolv.conf"
+    fi
+
+    mount -t proc proc "${lxc_new}/proc" || fail_now "LXC mount /proc failed."
+    mount -t sysfs sysfs "${lxc_new}/sys" 2>/dev/null || true
+    mount --bind /dev "${lxc_new}/dev" || fail_now "LXC bind-mount /dev failed."
+    mount --bind /dev/pts "${lxc_new}/dev/pts" 2>/dev/null || true
+
+    chroot "$lxc_new" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get update -y || fail_now "apt-get update failed in LXC chroot."
+
+    (
+        chroot "$lxc_new" /usr/bin/env DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFFNEW=1 \
+            apt-get install -y --no-install-recommends \
+            openssh-server sudo locales ca-certificates curl wget gnupg \
+            iproute2 iputils-ping nftables iptables ifupdown netplan.io isc-dhcp-client \
+            chrony fail2ban python3-systemd dbus udev systemd systemd-sysv systemd-resolved \
+            nano vim-tiny less htop
+    ) &
+    local ap_pid=$!
+    pct=82
+    while kill -0 "$ap_pid" 2>/dev/null; do
+        if [ "$pct" -lt 91 ]; then pct=$((pct + 1)); fi
+        sp "$pct" "Installing Debian 13 LXC SSH, network & system packages..."
+        sleep 3
+    done
+    wait "$ap_pid" || fail_now "Package installation failed in LXC chroot."
+
+    sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "${lxc_new}/etc/locale.gen" 2>/dev/null || true
+    chroot "$lxc_new" locale-gen >/dev/null 2>&1 || true
+    printf 'LANG=en_US.UTF-8\n' > "${lxc_new}/etc/default/locale"
+
+    if [ -f "$B/lxc_net/interfaces" ]; then cp -a "$B/lxc_net/interfaces" "${lxc_new}/etc/network/interfaces"; fi
+    if [ -d "$B/lxc_net/interfaces.d" ]; then cp -a "$B/lxc_net/interfaces.d" "${lxc_new}/etc/network/"; fi
+    if [ -d "$B/lxc_net/netplan" ]; then
+        mkdir -p "${lxc_new}/etc/netplan"
+        cp -a "$B/lxc_net/netplan/." "${lxc_new}/etc/netplan/" 2>/dev/null || true
+    fi
+
+    if [ ! -f "${lxc_new}/etc/network/interfaces" ] || ! grep -q "$lxc_if" "${lxc_new}/etc/network/interfaces" 2>/dev/null; then
+        cat > "${lxc_new}/etc/network/interfaces" << LIFEOF
+auto lo
+iface lo inet loopback
+
+auto ${lxc_if}
+LIFEOF
+        if [ -n "$lxc_ip4" ]; then
+            cat >> "${lxc_new}/etc/network/interfaces" << LIF4EOF
+iface ${lxc_if} inet static
+    address ${lxc_ip4}
+${lxc_gw:+    gateway ${lxc_gw}}
+LIF4EOF
+        else
+            echo "iface ${lxc_if} inet dhcp" >> "${lxc_new}/etc/network/interfaces"
+        fi
+    fi
+
+    mkdir -p "${lxc_new}/etc/systemd/network"
+    {
+        echo "[Match]"
+        echo "Name=${lxc_if}"
+        echo ""
+        echo "[Network]"
+        if [ -n "$lxc_ip4" ]; then
+            echo "Address=${lxc_ip4}"
+            if [ -n "$lxc_gw" ]; then echo "Gateway=${lxc_gw}"; fi
+        else
+            echo "DHCP=yes"
+        fi
+        if [ -n "$lxc_ip6" ]; then
+            echo "Address=${lxc_ip6}"
+            if [ -n "$lxc_gw6" ]; then echo "Gateway=${lxc_gw6}"; fi
+        fi
+        echo "DNS=1.1.1.1 8.8.8.8"
+    } > "${lxc_new}/etc/systemd/network/10-lxc-fallback.network"
+    chroot "$lxc_new" systemctl enable networking.service systemd-networkd.service systemd-resolved.service >/dev/null 2>&1 || true
+
+    mkdir -p "${lxc_new}/usr/local/sbin"
+    cp -f "$W/ensure-dual-ssh.sh" "$W/debian13-firstboot-optimize.sh" "${lxc_new}/usr/local/sbin/"
+    chmod 755 "${lxc_new}/usr/local/sbin/ensure-dual-ssh.sh" "${lxc_new}/usr/local/sbin/debian13-firstboot-optimize.sh"
+
+    for mp in "${lxc_new}/dev/pts" "${lxc_new}/dev" "${lxc_new}/proc" "${lxc_new}/sys"; do
+        mountpoint -q "$mp" 2>/dev/null && umount -lf "$mp" 2>/dev/null || true
+    done
+
+    chroot "$lxc_new" /usr/local/sbin/ensure-dual-ssh.sh || fail_now "ensure-dual-ssh.sh failed inside LXC chroot."
+    rm -f "${lxc_new}/usr/sbin/policy-rc.d"
+    ln -sf /run/systemd/resolve/stub-resolv.conf "${lxc_new}/etc/resolv.conf" 2>/dev/null || true
+
+    sp 94 "Verifying LXC Debian 13 SSH, sudoers & static busybox before swap..."
+    chroot "$lxc_new" sshd -t || fail_now "sshd -t failed inside staged LXC rootfs."
+    local ch_sshd_t
+    ch_sshd_t=$(chroot "$lxc_new" sshd -T 2>/dev/null || true)
+    echo "$ch_sshd_t" | grep -qE '^port 22$' || fail_now "Port 22 missing in staged LXC sshd -T."
+    echo "$ch_sshd_t" | grep -qE '^port 65222$' || fail_now "Port 65222 missing in staged LXC sshd -T."
+    if [ -x "${lxc_new}/usr/sbin/visudo" ]; then
+        chroot "$lxc_new" visudo -c || fail_now "visudo -c failed inside staged LXC rootfs."
+    fi
+    [ -x "${lxc_new}/usr/sbin/sshd" ] || fail_now "sshd binary missing in staged LXC rootfs."
+    [ -e "${lxc_new}/sbin/init" ] || [ -e "${lxc_new}/lib/systemd/systemd" ] || [ -e "${lxc_new}/usr/lib/systemd/systemd" ] || fail_now "systemd init missing in staged LXC rootfs."
+
+    cp -f "$bb_src" "${lxc_swap}/busybox"
+    chmod 755 "${lxc_swap}/busybox"
+    "${lxc_swap}/busybox" --list >/dev/null 2>&1 || fail_now "Copied static busybox verification failed."
+
+    if command -v shred >/dev/null 2>&1; then
+        shred -u "$C" 2>/dev/null || rm -f "$C"
+    else
+        rm -f "$C"
+    fi
+    unset TARGET_PASS
+
+    ensure_live_ssh_safe
+    ensure_live_firewall_safe
+    verify_ssh_tcp_ports || fail_now "Live SSH TCP check failed before swap."
+
+    echo DONE > "$S"
+    sp 100 "100% Verified (LXC ${DEB_ARCH})! Swapping rootfs & rebooting in 4s (/dev/net/tun preserved)..."
+    mkdir -p "${lxc_new}/var/log"
+    cp -f "$L" "${lxc_new}/var/log/debian13-lxc-install.log" 2>/dev/null || true
+    sleep 4
+
+    "${lxc_swap}/busybox" sh -c '
+        BB="/.lxc-swap/busybox"
+        "$BB" mkdir -p /.old-os
+        for item in /* /.[!.]* /..?*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            base="${item##*/}"
+            case "$base" in
+                dev|proc|sys|run|lost+found|.lxc-new|.lxc-swap|.old-os) continue ;;
+            esac
+            if "$BB" grep -qE "[[:space:]]/${base}([[:space:]]|$)" /proc/mounts 2>/dev/null; then continue; fi
+            "$BB" mv "$item" /.old-os/ 2>/dev/null || true
+        done
+        for item in /.lxc-new/* /.lxc-new/.[!.]* /.lxc-new/..?*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            base="${item##*/}"
+            case "$base" in
+                dev|proc|sys|run|lost+found) continue ;;
+            esac
+            if [ -e "/$base" ] || [ -L "/$base" ]; then
+                "$BB" mv "/$base" "/.old-os/${base}.old" 2>/dev/null || "$BB" rm -rf "/$base"
+            fi
+            "$BB" mv "$item" /
+        done
+        "$BB" sync
+        kill -INT 1 2>/dev/null || true
+        "$BB" sleep 3
+        "$BB" reboot -f
+    '
+    exit 0
+}
+
+if [ "$VIRT_TYPE" = "lxc" ]; then
+    run_lxc_debian13
+fi
+
+# KVM / VM Pipeline
 sp 64 "Downloading & checking bohanyang/debi flags..."
 for try in 1 2 3; do
     if curl -fsSL --retry 3 --retry-delay 2 "https://raw.githubusercontent.com/bohanyang/debi/master/debi.sh" -o "$W/debi.sh"; then
@@ -988,21 +1580,22 @@ if [ ! -s "$W/debi.sh" ] || ! bash -n "$W/debi.sh" 2>/dev/null; then
     fail_now "debi.sh download or syntax check failed."
 fi
 
-# Auto-detect architecture fallback if unset
-if [ -z "${DEB_ARCH:-}" ]; then
-    case "$(uname -m)" in
-        aarch64|arm64) DEB_ARCH="arm64"; SERIAL_DEV="ttyAMA0"; SERIAL_CON="console=ttyAMA0,115200 console=tty0" ;;
-        x86_64|amd64)  DEB_ARCH="amd64"; SERIAL_DEV="ttyS0";   SERIAL_CON="console=ttyS0,115200 console=tty0" ;;
-        *) fail_now "Unsupported architecture: $(uname -m)" ;;
-    esac
-fi
+# Smart Mirror Speed Probe
+BEST_MIRROR=$(select_fastest_debian_mirror)
+MIRROR_HOST="${BEST_MIRROR#http*://}"
+MIRROR_HOST="${MIRROR_HOST%%/*}"
+CF_OK=0
+if curl -fsI --max-time 3 "https://deb.debian.org/debian/dists/trixie/Release" >/dev/null 2>&1; then CF_OK=1; fi
 
-# Dynamically check supported debi.sh flags
 DA_COMMON=(--version 13 --architecture "$DEB_ARCH" --user "$TARGET_USER" --password "$TARGET_PASS" --install "openssh-server sudo curl wget ca-certificates iptables ufw nftables")
 if grep -q -- '--bbr' "$W/debi.sh"; then DA_COMMON+=(--bbr); fi
-DA_CF=("${DA_COMMON[@]}")
-if grep -q -- '--cloudflare' "$W/debi.sh"; then DA_CF+=(--cloudflare); fi
-sp 70 "debi.sh verified for ${DEB_ARCH} (supported flags checked)."
+DA_PRIMARY=("${DA_COMMON[@]}")
+if [ "$CF_OK" -eq 1 ] && grep -q -- '--cloudflare' "$W/debi.sh"; then
+    DA_PRIMARY+=(--cloudflare)
+elif grep -q -- '--mirror-protocol' "$W/debi.sh" && [ -n "$MIRROR_HOST" ]; then
+    :
+fi
+sp 70 "debi.sh verified for ${DEB_ARCH} (mirror probe: ${MIRROR_HOST})."
 
 run_debi_with_progress(){
     local mode="$1"
@@ -1018,13 +1611,13 @@ run_debi_with_progress(){
         local tail_txt
         tail_txt="$(tail -n 10 "$L" 2>/dev/null || true)"
         if echo "$tail_txt" | grep -qiE 'initrd|ramdisk'; then
-            [ "$pct" -lt 82 ] && pct=82
+            if [ "$pct" -lt 82 ]; then pct=82; fi
             stage_msg="Downloading & patching Debian 13 (${DEB_ARCH}) initrd (${mode})..."
         elif echo "$tail_txt" | grep -qiE 'vmlinuz|kernel|linux'; then
-            [ "$pct" -lt 78 ] && pct=78
+            if [ "$pct" -lt 78 ]; then pct=78; fi
             stage_msg="Downloading Debian 13 (${DEB_ARCH}) netboot kernel (${mode})..."
         elif echo "$tail_txt" | grep -qiE 'grub|update-grub'; then
-            [ "$pct" -lt 87 ] && pct=87
+            if [ "$pct" -lt 87 ]; then pct=87; fi
             stage_msg="Configuring GRUB2 bootloader entry (${mode})..."
         elif [ "$pct" -lt 88 ]; then
             pct=$((pct + 1))
@@ -1036,17 +1629,16 @@ run_debi_with_progress(){
 }
 
 sp 74 "Staging Debian 13 (${DEB_ARCH}) netboot & injecting SSH/optimizer..."
-if ! run_debi_with_progress "Cloudflare mirror" "${DA_CF[@]}"; then
-    fix "debi.sh failed with Cloudflare mirror; auto-debugging DNS/APT and retrying with default mirror..."
+if ! run_debi_with_progress "primary mirror" "${DA_PRIMARY[@]}"; then
+    fix "debi.sh failed on primary mirror; auto-debugging DNS/APT and retrying with default mirror..."
     auto_fix_dns_and_time
     auto_fix_apt_locks
     rm -rf /boot/debian-* /boot/debi* /etc/default/grub.d/zz-debi.cfg 2>/dev/null || true
-    if ! run_debi_with_progress "default Debian mirror" "${DA_COMMON[@]}"; then
-        fail_now "debi.sh failed on both Cloudflare and default Debian mirrors."
+    if ! run_debi_with_progress "fallback Debian mirror" "${DA_COMMON[@]}"; then
+        fail_now "debi.sh failed on both primary and fallback Debian mirrors."
     fi
 fi
 
-# Scrub plaintext password file now that debi.sh no longer needs it
 if command -v shred >/dev/null 2>&1; then
     shred -u "$C" 2>/dev/null || rm -f "$C"
 else
@@ -1056,22 +1648,22 @@ unset TARGET_PASS
 
 sp 90 "Debian 13 (${DEB_ARCH}) staged. Verifying kernel, GRUB & initrd payloads..."
 
-# Inject cloud serial console into GRUB config if missing, then validate grub.cfg
 if [ -f /etc/default/grub.d/zz-debi.cfg ] && ! grep -q "${SERIAL_DEV}" /etc/default/grub.d/zz-debi.cfg; then
     if grep -q 'GRUB_CMDLINE_LINUX' /etc/default/grub.d/zz-debi.cfg; then
         sed -i "s|GRUB_CMDLINE_LINUX=\"\([^\"]*\)\"|GRUB_CMDLINE_LINUX=\"\1 ${SERIAL_CON}\"|" /etc/default/grub.d/zz-debi.cfg || true
-        update-grub >/dev/null 2>&1 || grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true
+        rebuild_grub_any
     fi
 fi
 
-if [ -f /boot/grub/grub.cfg ] && command -v grub-script-check >/dev/null 2>&1; then
-    grub-script-check /boot/grub/grub.cfg || fail_now "/boot/grub/grub.cfg syntax check failed."
-fi
+for gcheck in /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
+    if [ -f "$gcheck" ] && command -v grub-script-check >/dev/null 2>&1; then
+        grub-script-check "$gcheck" || fail_now "$gcheck syntax check failed."
+    fi
+done
 
-# Auto-locate actual Debian Installer kernel & initrd (never match host Ubuntu/OMR kernel)
 KERNEL=""
 INITRD=""
-for gcfg in /boot/grub/custom.cfg /boot/grub/grub.cfg; do
+for gcfg in /boot/grub/custom.cfg /boot/grub2/custom.cfg /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
     [ -f "$gcfg" ] || continue
     if [ -z "$KERNEL" ]; then
         GRUB_KERNEL=$(awk '/menuentry .*Debian Installer|--id debi/ {flag=1} flag && /^[[:space:]]*linux/ {print $2; exit} flag && /^\}/ {flag=0}' "$gcfg" 2>/dev/null || true)
@@ -1091,7 +1683,6 @@ done
 if [ -z "$KERNEL" ]; then KERNEL=$(ls -1t /boot/debian-*/linux* /boot/debi*/linux* /boot/debian-*/vmlinuz* /boot/debi*/vmlinuz* 2>/dev/null | head -n1 || true); fi
 if [ -z "$INITRD" ]; then INITRD=$(ls -1t /boot/debian-*/initrd* /boot/debi*/initrd* 2>/dev/null | head -n1 || true); fi
 
-# Also ensure serial console is present in custom.cfg if debi.sh placed menuentry there
 if [ -f /boot/grub/custom.cfg ] && grep -qE "menuentry .*Debian Installer|--id debi" /boot/grub/custom.cfg && ! grep -q "${SERIAL_DEV}" /boot/grub/custom.cfg; then
     sed -i -E "s|^([[:space:]]*linux[[:space:]]+[^#]*)|\1 ${SERIAL_CON}|" /boot/grub/custom.cfg || true
 fi
@@ -1244,8 +1835,12 @@ start_install(){
         mon
         return
     fi
-    local a deb_arch serial_dev serial_con u p1 p2 c os_id os_ver
+    local a deb_arch serial_dev serial_con virt_type tun_stat u p1 p2 c os_id os_ver
+    local ssh_key_only="$CLI_SSH_KEY_ONLY" strict_fw="$CLI_STRICT_FW" omr_ports="$CLI_OMR_PORTS" mtu_1500="$CLI_MTU_1500"
     a=$(uname -m)
+    virt_type=$(detect_virt_type)
+    tun_stat="MISSING"
+    if [ -c /dev/net/tun ]; then tun_stat="OK (/dev/net/tun)"; fi
     case "$a" in
         aarch64|arm64)
             deb_arch="arm64"
@@ -1259,23 +1854,60 @@ start_install(){
             ;;
         *)
             echo "ERROR: Unsupported CPU architecture '$a' (only arm64/aarch64 and amd64/x86_64 are supported)."
-            read -rp "Press Enter..."
-            return
+            [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
+            return 1
             ;;
     esac
+
+    # Pre-flight RAM & Disk Space Checks
+    local ram_mb disk_mb
+    ram_mb=$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)
+    disk_mb=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 5000)
+    if [ "${ram_mb:-0}" -lt 450 ]; then
+        echo "ERROR: Insufficient RAM (${ram_mb}MB). Minimum ~512MB required."
+        [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
+        return 1
+    fi
+    if [ "${disk_mb:-0}" -lt 3072 ]; then
+        echo "ERROR: Insufficient free disk space on / (${disk_mb}MB). At least 3072MB (3GB) required."
+        [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
+        return 1
+    fi
+
     os_id=$(awk -F= '/^ID=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || true)
     os_ver=$(awk -F= '/^VERSION_ID=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || true)
 
+    if [ "$virt_type" = "lxc" ]; then
+        echo "=== LXC Container Mode Detected (Proxmox/Container) ==="
+        echo "Detected: $a -> Debian $deb_arch | Virt: LXC | TUN/TAP: $tun_stat"
+        echo "Note: LXC has no GRUB/initramfs; once 100% verified in /.lxc-new,"
+        echo "      it atomically swaps rootfs & reboots (Proxmox host /dev/net/tun untouched)."
+    elif command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi "SecureBoot enabled"; then
+        echo ""
+        echo "[WARNING] UEFI Secure Boot is ENABLED on this server!"
+        echo "          Netboot Debian Installer may be rejected by UEFI if Secure Boot is enforced."
+        if [ "$CLI_YES" -eq 0 ]; then
+            read -rp "Continue anyway? (y/N): " c
+            [[ "$c" =~ ^[Yy]$ ]] || return
+        fi
+    fi
+
+    if [ "${ram_mb:-1024}" -lt 1024 ]; then
+        echo "[NOTICE] RAM is ${ram_mb}MB (<1GB). Low-memory mode will be used."
+    fi
+
     if [ "$auto_reboot" -eq 1 ]; then
         echo "=== Option 5: Debian 13 Reset and Reinstall OS (Fresh From Scratch) ==="
-        echo "Detected Arch: $a -> Debian $deb_arch | Serial: $serial_dev | Auto-Reboot: ON"
+        echo "Detected Arch: $a -> Debian $deb_arch | Virt: $virt_type | RAM: ${ram_mb}MB | Disk Free: ${disk_mb}MB | Auto-Reboot: ON"
         echo "SSH: 22 & 65222 Always Protected + Auto-Captured Keys & Host Keys"
-        read -rp "This will RESET & REINSTALL Debian 13 ($deb_arch) from scratch and AUTO-REBOOT. Type YES to continue: " c
-        [ "$c" = "YES" ] || return
+        if [ "$CLI_YES" -eq 0 ]; then
+            read -rp "This will RESET & REINSTALL Debian 13 ($deb_arch) from scratch and AUTO-REBOOT. Type YES to continue: " c
+            [ "$c" = "YES" ] || return
+        fi
     else
         echo "=== Option 1: Install Debian 13 ($deb_arch) ==="
-        echo "Detected Arch: $a -> Debian $deb_arch | SSH: 22 & 65222 + Auto-Captured Keys | OMR: Auto-Stop"
-        if [ "$os_id" = "debian" ] && [ "$os_ver" = "13" ]; then
+        echo "Detected Arch: $a -> Debian $deb_arch | Virt: $virt_type | RAM: ${ram_mb}MB | Disk Free: ${disk_mb}MB"
+        if [ "$os_id" = "debian" ] && [ "$os_ver" = "13" ] && [ "$CLI_YES" -eq 0 ]; then
             echo ""
             echo "[WARNING] This server is ALREADY running Debian 13 (trixie)!"
             echo "          Running Option 1 will WIPE & REINSTALL Debian 13 ($deb_arch) on next reboot."
@@ -1284,33 +1916,57 @@ start_install(){
         fi
     fi
 
-    read -rp "Debian username [debian]: " u
-    u="${u:-debian}"
-    while true; do
-        read -rsp "Password for '$u' and 'root' [debian]: " p1; echo ""
-        if [ -z "$p1" ]; then
-            p1="debian"
-            echo "Using default password: debian"
-            break
+    if [ "$CLI_YES" -eq 1 ]; then
+        u="$CLI_USER"
+        p1="$CLI_PASS"
+    else
+        read -rp "Debian username [debian]: " u
+        u="${u:-debian}"
+        while true; do
+            read -rsp "Password for '$u' and 'root' [debian]: " p1; echo ""
+            if [ -z "$p1" ]; then
+                p1="debian"
+                echo "Using default password: debian"
+                break
+            fi
+            read -rsp "Confirm password: " p2; echo ""
+            [ "$p1" = "$p2" ] && break
+            echo "Mismatch. Try again."
+        done
+
+        echo ""
+        read -rp "Hardening: Enable SSH key-only auth (if keys captured)? (y/N): " c
+        [[ "$c" =~ ^[Yy]$ ]] && ssh_key_only=1
+        read -rp "Firewall : Enable strict drop nftables (allows 22 & 65222)? (y/N): " c
+        if [[ "$c" =~ ^[Yy]$ ]]; then
+            strict_fw=1
+            read -rp "           Also allow OpenMPTCProuter ports (80,443,65001,65101,65280,51820,1194)? (y/N): " c
+            [[ "$c" =~ ^[Yy]$ ]] && omr_ports=1
         fi
-        read -rsp "Confirm password: " p2; echo ""
-        [ "$p1" = "$p2" ] && break
-        echo "Mismatch. Try again."
-    done
+        if [ "$virt_type" = "kvm" ]; then
+            read -rp "Network  : Clamp NIC MTU to 1500 (recommended if OCI MTU=9000 + VPN/OMR)? (y/N): " c
+            [[ "$c" =~ ^[Yy]$ ]] && mtu_1500=1
+        fi
+    fi
 
     if [ "$auto_reboot" -eq 1 ]; then
         rm -rf /etc/default/grub.d/zz-debi.cfg /boot/debian-* /boot/debi* "$W" "$B" 2>/dev/null || true
+        for gcfg in /boot/grub/custom.cfg /boot/grub2/custom.cfg; do
+            if [ -f "$gcfg" ] && grep -qE "menuentry .*Debian Installer|--id debi" "$gcfg" 2>/dev/null; then
+                rm -f "$gcfg" 2>/dev/null || true
+            fi
+        done
     fi
 
     umask 077
     mkdir -p "$W" "$B"
     if [ "$auto_reboot" -eq 1 ]; then touch "$W/autoreboot"; else rm -f "$W/autoreboot"; fi
-    printf 'TARGET_USER=%q\nTARGET_PASS=%q\nAUTO_REBOOT=%q\nDEB_ARCH=%q\nSERIAL_DEV=%q\nSERIAL_CON=%q\n' \
-        "$u" "$p1" "$auto_reboot" "$deb_arch" "$serial_dev" "$serial_con" > "$C"
+    printf 'TARGET_USER=%q\nTARGET_PASS=%q\nAUTO_REBOOT=%q\nDEB_ARCH=%q\nSERIAL_DEV=%q\nSERIAL_CON=%q\nVIRT_TYPE=%q\nSSH_KEY_ONLY=%q\nSTRICT_FW=%q\nOMR_PORTS=%q\nCLAMP_MTU_1500=%q\n' \
+        "$u" "$p1" "$auto_reboot" "$deb_arch" "$serial_dev" "$serial_con" "$virt_type" "$ssh_key_only" "$strict_fw" "$omr_ports" "$mtu_1500" > "$C"
     chmod 600 "$C"
     mkw
     : > "$L"; : > "$E"
-    echo "0|Launching background installer (${deb_arch})..." > "$P"
+    echo "0|Launching background installer (${deb_arch} | ${virt_type})..." > "$P"
     echo RUNNING > "$S"
 
     if command -v systemd-run >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
@@ -1327,7 +1983,11 @@ start_install(){
         echo $! > "$I"
     fi
     sleep 1
-    mon
+    if [ "$CLI_YES" -eq 1 ] && [ -n "$CLI_ACTION" ]; then
+        echo "Background worker started (PID $(cat "$I" 2>/dev/null || echo '?')). Run 'bash setup.sh --status' to view live progress."
+    else
+        mon
+    fi
 }
 
 opt1(){ start_install 0; }
@@ -1352,24 +2012,30 @@ opt2(){
         echo STOPPED > "$S"
         echo "0|Stopped by user" > "$P"
         echo "[$(date '+%F %T')] Stopped by user." >> "$L"
+        for mp in /.lxc-new/dev/pts /.lxc-new/dev /.lxc-new/proc /.lxc-new/sys; do
+            mountpoint -q "$mp" 2>/dev/null && umount -lf "$mp" 2>/dev/null || true
+        done
+        rm -rf /.lxc-new /.lxc-swap 2>/dev/null || true
         echo "Stopped."
     else
         echo "No active background installation."
     fi
     ss -tlnp | grep -E ':(22|65222)\b' || true
-    read -rp "Press Enter..."
+    [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
 }
 
 opt4(){
-    echo "=== Option 4: Revert All Changes & Restore OMR ==="
+    echo "=== Option 4: Revert All Changes & Restore Previous OS/OMR ==="
     if [ ! -f "$B/.ok" ] && ! runq && [ ! -f /etc/default/grub.d/zz-debi.cfg ]; then
         echo "No active migration or backup found in $B. Nothing to revert (system untouched)."
-        read -rp "Press Enter..."
+        [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
         return
     fi
-    local c p u IP4_BIN="" IP6_BIN="" PIF="" PGW=""
-    read -rp "Proceed with full revert? (y/N): " c
-    [[ "$c" =~ ^[Yy]$ ]] || return
+    local c p IP4_BIN="" IP6_BIN="" PIF="" PGW="" mp
+    if [ "$CLI_YES" -eq 0 ]; then
+        read -rp "Proceed with full revert? (y/N): " c
+        [[ "$c" =~ ^[Yy]$ ]] || return
+    fi
     if runq; then
         command -v systemctl >/dev/null 2>&1 && systemctl stop "${UNIT}.service" 2>/dev/null || true
         if [ -f "$I" ]; then
@@ -1379,6 +2045,10 @@ opt4(){
     fi
 
     rm -rf /etc/default/grub.d/zz-debi.cfg /boot/debian-* /boot/debi* /boot/grub/custom.cfg
+    for mp in /.lxc-new/dev/pts /.lxc-new/dev /.lxc-new/proc /.lxc-new/sys; do
+        mountpoint -q "$mp" 2>/dev/null && umount -lf "$mp" 2>/dev/null || true
+    done
+    rm -rf /.lxc-new /.lxc-swap
     [ -f "$B/grub/grub" ] && cp -a "$B/grub/grub" /etc/default/grub
     [ -d "$B/grub/grub.d" ] && { rm -rf /etc/default/grub.d; cp -a "$B/grub/grub.d" /etc/default/grub.d; }
     [ -d "$B/grub/grub.d_scripts" ] && { rm -rf /etc/grub.d; cp -a "$B/grub/grub.d_scripts" /etc/grub.d; }
@@ -1386,7 +2056,7 @@ opt4(){
     if [ -f "$B/efi.tar.gz" ] && mountpoint -q /boot/efi 2>/dev/null; then
         tar -xzf "$B/efi.tar.gz" -C /boot/efi 2>/dev/null || true
     fi
-    update-grub 2>/dev/null || grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
+    rebuild_host_grub
 
     rm -f /etc/ssh/sshd_config.d/00-dual-ssh-ports.conf /etc/systemd/system/ssh.socket.d/ports-22-65222.conf
     [ -f "$B/ssh/sshd_config" ] && cp -a "$B/ssh/sshd_config" /etc/ssh/sshd_config
@@ -1415,7 +2085,6 @@ opt4(){
         "${IP6_BIN}-restore" < "$B/iptables.v6" 2>/dev/null || true
     fi
 
-    # Start non-shorewall OMR services first, then timers, then shorewall last
     if [ -f "$B/omr_svc" ]; then
         while IFS= read -r u; do
             [ -n "$u" ] || continue
@@ -1434,10 +2103,166 @@ opt4(){
     fi
 
     rm -rf "$W" "$B"
-    echo "Reverted cleanly. Ubuntu 22.04 & OMR restored."
+    echo "Reverted cleanly. Previous OS & OMR restored."
     ss -tlnp | grep -E ':(22|65222)\b' || true
-    read -rp "Press Enter..."
+    [ "$CLI_YES" -eq 0 ] && read -rp "Press Enter..."
 }
+
+opt6_audit(){
+    local PASS=0 WARN=0 FAIL=0 FIXES=()
+    ok()   { PASS=$((PASS+1)); printf "\033[0;32m[PASS]\033[0m %s\n" "$1"; }
+    warn() { WARN=$((WARN+1)); printf "\033[1;33m[WARN]\033[0m %s\n" "$1"; [ -n "${2:-}" ] && FIXES+=("$2"); }
+    fail() { FAIL=$((FAIL+1)); printf "\033[0;31m[FAIL]\033[0m %s\n" "$1"; [ -n "${2:-}" ] && FIXES+=("$2"); }
+    hdr()  { printf "\n\033[1;36m=== %s ===\033[0m\n" "$1"; }
+    info() { printf "       %s\n" "$1"; }
+
+    local v_type; v_type=$(detect_virt_type)
+    echo "======================================================================"
+    echo "  Debian 13 (Trixie) Deep VPS Verification & Security Audit"
+    echo "  Host: $(hostname) | Virt: $v_type | Date: $(date '+%F %T %Z')"
+    echo "======================================================================"
+
+    hdr "1. OS, Hardware, UEFI/LXC & Kernel"
+    local os_id os_ver os_code os_pretty arch_u arch_d kver taint
+    os_id=$(awk -F= '/^ID=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || true)
+    os_ver=$(awk -F= '/^VERSION_ID=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || true)
+    os_code=$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || true)
+    os_pretty=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || true)
+    if [ "$os_id" = "debian" ] && [ "$os_ver" = "13" ] && [ "$os_code" = "trixie" ]; then
+        ok "OS verified: ${os_pretty}"
+    else
+        fail "Unexpected OS: ${os_pretty:-unknown} (expected Debian 13 trixie)"
+    fi
+    arch_u=$(uname -m); arch_d=$(dpkg --print-architecture 2>/dev/null || echo unknown)
+    if { [ "$arch_u" = "aarch64" ] && [ "$arch_d" = "arm64" ]; } || { [ "$arch_u" = "x86_64" ] && [ "$arch_d" = "amd64" ]; }; then
+        ok "Architecture verified: uname=$arch_u, dpkg=$arch_d (CPUs: $(nproc 2>/dev/null || echo '?'))"
+    else
+        fail "Architecture mismatch: uname=$arch_u, dpkg=$arch_d"
+    fi
+    kver=$(uname -r)
+    ok "Running kernel: $kver (Virt: $v_type)"
+    if [ "$v_type" = "lxc" ]; then
+        if [ -c /dev/net/tun ]; then ok "LXC TUN/TAP (/dev/net/tun) active"; else warn "LXC /dev/net/tun missing"; fi
+    else
+        taint=$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)
+        [ "${taint:-0}" -eq 0 ] && ok "Kernel untainted (0)" || warn "Kernel tainted: $taint"
+        if [ -d /sys/firmware/efi ]; then ok "UEFI boot mode (/sys/firmware/efi)"; else ok "Legacy BIOS boot mode"; fi
+    fi
+
+    hdr "2. APT Repositories & Packages"
+    local suite broken_pkgs non_ii rc_pkgs pending_upg
+    for suite in trixie trixie-updates trixie-security; do
+        grep -rq "$suite" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null && ok "APT suite: $suite" || warn "APT suite missing: $suite"
+    done
+    if grep -rqE 'ubuntu|jammy|focal|noble' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+        fail "Old Ubuntu APT entries present"
+    else
+        ok "No old Ubuntu APT sources"
+    fi
+    broken_pkgs=$(dpkg --audit 2>&1 || true)
+    non_ii=$(dpkg -l 2>/dev/null | awk 'NR>5 && $1 !~ /^ii$|^rc$/ {print $2":"$1}' || true)
+    if [ -z "$broken_pkgs" ] && [ -z "$non_ii" ]; then ok "dpkg database clean (0 broken packages)"; else fail "Broken packages: ${non_ii:-$broken_pkgs}" "dpkg --configure -a && apt-get install -f -y"; fi
+    rc_pkgs=$(dpkg -l 2>/dev/null | awk 'NR>5 && $1=="rc" {print $2}' | tr '\n' ' ' || true)
+    [ -z "$rc_pkgs" ] && ok "No residual (rc) packages" || warn "Residual (rc) packages: $rc_pkgs" "dpkg --purge $rc_pkgs"
+    apt-get update -qq >/dev/null 2>&1 && ok "apt-get update succeeded" || fail "apt-get update failed"
+    pending_upg=$(apt-get -s upgrade 2>/dev/null | awk '/^[0-9]+ upgraded,/{print $1}' || echo 0)
+    [ "${pending_upg:-0}" -eq 0 ] && ok "0 pending upgrades" || warn "$pending_upg upgrade(s) pending" "apt-get update && apt-get -y full-upgrade"
+
+    hdr "3. Bootloader, Filesystem & Leftovers"
+    if [ "$v_type" != "lxc" ]; then
+        if [ -d /sys/firmware/efi ]; then
+            mountpoint -q /boot/efi 2>/dev/null && ok "/boot/efi mounted" || fail "/boot/efi NOT mounted!"
+        fi
+        [ -s "/boot/vmlinuz-${kver}" ] && [ -s "/boot/initrd.img-${kver}" ] && ok "Active kernel & initramfs in /boot (${kver})" || fail "Missing /boot kernel or initramfs"
+        if [ -f /boot/grub/grub.cfg ] && command -v grub-script-check >/dev/null 2>&1; then
+            grub-script-check /boot/grub/grub.cfg 2>/dev/null && ok "grub.cfg syntax valid" || fail "grub.cfg syntax error!"
+        fi
+    fi
+    local leftovers=() d
+    [ -d /opt/debian13-migration ] && leftovers+=("/opt/debian13-migration")
+    [ -d /var/backups/debian13-migration ] && leftovers+=("/var/backups/debian13-migration")
+    [ -d /.old-os ] && leftovers+=("/.old-os")
+    [ -f /etc/default/grub.d/zz-debi.cfg ] && leftovers+=("/etc/default/grub.d/zz-debi.cfg")
+    for d in /boot/debian-* /boot/debi*; do [ -e "$d" ] && leftovers+=("$d"); done
+    [ "${#leftovers[@]}" -eq 0 ] && ok "Zero migration/installer leftovers" || warn "Leftovers: ${leftovers[*]}" "rm -rf ${leftovers[*]}"
+
+    hdr "4. SSH (Ports 22 & 65222), Keys & Sudoers"
+    systemctl is-active --quiet ssh.service 2>/dev/null && ok "ssh.service active" || fail "ssh.service NOT active" "systemctl restart ssh.service"
+    local sk st_sk
+    for sk in ssh.socket sshd-vsock.socket sshd-unix-local.socket; do
+        st_sk=$(systemctl is-enabled "$sk" 2>/dev/null || true)
+        st_sk=$(printf '%s' "$st_sk" | head -n1 | tr -d ' \r\n')
+        [ -z "$st_sk" ] && st_sk="not-found"
+        { [ "$st_sk" = "masked" ] || [ "$st_sk" = "not-found" ]; } && ok "$sk: $st_sk" || warn "$sk is $st_sk" "systemctl mask --now $sk"
+    done
+    sshd -t 2>/dev/null && ok "sshd -t valid" || fail "sshd -t failed"
+    local pt banner
+    for pt in 22 65222; do
+        if ss -tln 2>/dev/null | grep -qE ":${pt}\b"; then
+            banner=$(timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/${pt}; head -n1 <&3" 2>/dev/null | tr -d '\r' || true)
+            echo "$banner" | grep -q '^SSH-2\.0-' && ok "Port $pt open ($banner)" || fail "Port $pt no SSH banner"
+        else
+            fail "Port $pt NOT listening" "systemctl restart ssh.service"
+        fi
+    done
+    local ak perm kvalid key_count=0
+    for ak in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+        [ -f "$ak" ] || continue
+        perm=$(stat -c '%a' "$ak" 2>/dev/null || echo 0)
+        kvalid=$(ssh-keygen -l -f "$ak" 2>/dev/null | wc -l || echo 0)
+        key_count=$((key_count + kvalid))
+        [ "$perm" = "600" ] && [ "$kvalid" -gt 0 ] && ok "$ak valid ($kvalid key(s))" || warn "$ak perm=$perm keys=$kvalid"
+    done
+    [ "$key_count" -eq 0 ] && warn "No SSH keys in authorized_keys"
+    if command -v visudo >/dev/null 2>&1; then
+        visudo -c >/dev/null 2>&1 && ok "visudo -c valid" || fail "visudo -c error!" "chmod 440 /etc/sudoers.d/* && visudo -c"
+    fi
+
+    hdr "5. Firewall, Fail2Ban & Ports"
+    systemctl is-active --quiet fail2ban.service 2>/dev/null && ok "fail2ban active" || warn "fail2ban inactive" "systemctl enable --now fail2ban"
+    if command -v nft >/dev/null 2>&1 && [ -f /etc/nftables.conf ]; then
+        nft list ruleset 2>/dev/null | grep -q '22' && nft list ruleset 2>/dev/null | grep -q '65222' && ok "nftables allows 22 & 65222" || warn "nftables check incomplete"
+    fi
+
+    hdr "6. Network, Systemd, BBR & Resources"
+    ip route show default 2>/dev/null | grep -q 'default' && ok "Default route up: $(ip route show default | head -n1)" || fail "No default route"
+    getent hosts deb.debian.org >/dev/null 2>&1 && ok "DNS working" || fail "DNS broken"
+    [ -f /var/lib/debian13-firstboot.done ] && ok "First-boot optimizer completed" || warn "First-boot optimizer not completed yet"
+    local failed_u; failed_u=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ' || true)
+    [ -z "$failed_u" ] && ok "0 failed systemd units" || fail "Failed units: $failed_u"
+    local cc qd; cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown); qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)
+    [ "$cc" = "bbr" ] && [ "$qd" = "fq" ] && ok "TCP BBR active ($cc + $qd)" || warn "TCP CC=$cc qdisc=$qd"
+    local root_use root_avail ram_h swap_h j_use
+    root_use=$(df -P / | awk 'NR==2{print $5}' | tr -d '%'); root_avail=$(df -Ph / | awk 'NR==2{print $4}')
+    ram_h=$(free -h | awk '/^Mem:/{print $2}')
+    swap_h=$(swapon --show --noheadings --bytes 2>/dev/null | awk '{s+=$3} END{printf "%.1fG", s/1073741824}')
+    j_use=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)?[KMGTP]?' | tail -n1 || echo "?")
+    ok "Resources: Disk=${root_use}% (${root_avail} free) | RAM=${ram_h} | Swap=${swap_h:-0.0G} | Journal=${j_use}"
+
+    echo ""
+    echo "======================================================================"
+    printf "  DEEP AUDIT SUMMARY: \033[0;32m%d PASS\033[0m | \033[1;33m%d WARN\033[0m | \033[0;31m%d FAIL\033[0m\n" "$PASS" "$WARN" "$FAIL"
+    echo "======================================================================"
+    if [ "${#FIXES[@]}" -gt 0 ]; then
+        echo ""
+        echo "Recommended Fix Commands:"
+        for idx in "${!FIXES[@]}"; do printf "  %d) %s\n" "$((idx+1))" "${FIXES[$idx]}"; done
+    fi
+    [ "$CLI_YES" -eq 0 ] && [ -z "$CLI_ACTION" ] && read -rp "Press Enter..."
+}
+
+# Non-interactive / CLI Dispatch
+if [ -n "$CLI_ACTION" ]; then
+    case "$CLI_ACTION" in
+        install)   opt1 ;;
+        reinstall) opt5 ;;
+        stop)      opt2 ;;
+        status)    mon ;;
+        revert)    opt4 ;;
+        audit)     opt6_audit ;;
+    esac
+    exit 0
+fi
 
 while true; do
     clear 2>/dev/null || true
@@ -1446,21 +2271,25 @@ while true; do
     runq && ST="RUNNING"
     OS_NOW=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2}' /etc/os-release 2>/dev/null || echo "Linux")
     ARCH_NOW=$(uname -m)
-    echo "=== Debian 13 VPS Manager (Auto-Detect ARM64 / AMD64) ==="
-    echo "OS: $OS_NOW | Arch: $ARCH_NOW | Status: $ST"
+    VIRT_NOW=$(detect_virt_type)
+    TUN_NOW="MISSING"; [ -c /dev/net/tun ] && TUN_NOW="OK"
+    echo "=== Debian 13 VPS Manager (Auto ARM64/AMD64 | KVM & LXC) ==="
+    echo "OS: $OS_NOW | Arch: $ARCH_NOW | Virt: $VIRT_NOW | TUN: $TUN_NOW | Status: $ST"
     echo "1. Install Debian 13 (Auto arm64/amd64, Live % & Background)"
     echo "2. Stop Installation (Live & Background)"
     echo "3. Connect to Installation Process"
     echo "4. Revert All Changes Made by This Script"
     echo "5. Debian 13 Reset and Reinstall OS (Auto arm64/amd64 + Auto-Reboot)"
+    echo "6. Deep Health & Security Audit (Check Complete Debian 13 VPS)"
     echo "0. Exit Menu (Background Job Keeps Running)"
-    read -rp "Select [0-5]: " ch
+    read -rp "Select [0-6]: " ch
     case "$ch" in
         1) opt1 ;;
         2) opt2 ;;
         3) mon ;;
         4) opt4 ;;
         5) opt5 ;;
+        6) opt6_audit ;;
         0) exit 0 ;;
         *) sleep 1 ;;
     esac
